@@ -1740,11 +1740,12 @@ static void calculateLayoutImpl(
               child->getProcessedDimension(dimension(crossAxis)).unit() ==
               Unit::Percent;
           // An auto cross-size parent only knows its own content-derived cross
-          // size after Step 6. Resolve percent cross sizes against that line
-          // size here; earlier measurement may have seen an indefinite owner
-          // and collapsed the child to padding/border.
+          // size after Step 6. For non-wrapping containers, that final cross
+          // size is the single flex line's cross size, so resolve percent cross
+          // sizes against it here. Wrapping containers need the final container
+          // cross size shared by all lines, not this per-line value.
           const FloatOptional resolvedPercentCrossLength =
-              hasPercentCrossLength &&
+              hasPercentCrossLength && !isNodeFlexWrap &&
                   (sizingModeCrossDim == SizingMode::MaxContent ||
                    sizingModeCrossDim == SizingMode::FitContent) &&
                   yoga::isDefined(flexLine.layout.crossDim)
