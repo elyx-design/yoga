@@ -1646,12 +1646,79 @@ static void calculateLayoutImpl(
         // axis
         const Align alignItem = resolveChildAlignment(node, child);
 
-        // If the child uses align stretch, we need to lay it out one more
-        // time, this time forcing the cross-axis size to be the computed
-        // cross size for the current line.
-        if (alignItem == Align::Stretch &&
-            !child->style().flexStartMarginIsAuto(crossAxis, direction) &&
-            !child->style().flexEndMarginIsAuto(crossAxis, direction)) {
+        const bool crossAxisMarginsAreAuto =
+            child->style().flexStartMarginIsAuto(crossAxis, direction) ||
+            child->style().flexEndMarginIsAuto(crossAxis, direction);
+        const bool shouldStretch =
+            alignItem == Align::Stretch && !crossAxisMarginsAreAuto;
+
+        // Re-run the child layout with a known cross size. This is the same
+        // machinery Yoga already uses for stretch; the late-percent fix below
+        // uses it only after the auto parent has computed its line cross size.
+        auto relayoutChildWithCrossSize = [&](float childCrossSize,
+                                              float crossOwnerSize) {
+          float childMainSize =
+              child->getLayout().measuredDimension(dimension(mainAxis));
+          childMainSize += child->style().computeMarginForAxis(
+              mainAxis, availableInnerWidth);
+
+          SizingMode childMainSizingMode = SizingMode::StretchFit;
+          SizingMode childCrossSizingMode = SizingMode::StretchFit;
+          constrainMaxSizeForMode(
+              child,
+              direction,
+              mainAxis,
+              availableInnerMainDim,
+              availableInnerWidth,
+              &childMainSizingMode,
+              &childMainSize);
+          constrainMaxSizeForMode(
+              child,
+              direction,
+              crossAxis,
+              crossOwnerSize,
+              availableInnerWidth,
+              &childCrossSizingMode,
+              &childCrossSize);
+
+          const float childWidth =
+              isMainAxisRow ? childMainSize : childCrossSize;
+          const float childHeight =
+              !isMainAxisRow ? childMainSize : childCrossSize;
+
+          auto alignContent = node->style().alignContent();
+          auto crossAxisDoesNotGrow =
+              alignContent != Align::Stretch && isNodeFlexWrap;
+          const SizingMode childWidthSizingMode =
+              yoga::isUndefined(childWidth) ||
+                  (!isMainAxisRow && crossAxisDoesNotGrow)
+              ? SizingMode::MaxContent
+              : SizingMode::StretchFit;
+          const SizingMode childHeightSizingMode =
+              yoga::isUndefined(childHeight) ||
+                  (isMainAxisRow && crossAxisDoesNotGrow)
+              ? SizingMode::MaxContent
+              : SizingMode::StretchFit;
+
+          calculateLayoutInternal(
+              child,
+              childWidth,
+              childHeight,
+              direction,
+              childWidthSizingMode,
+              childHeightSizingMode,
+              availableInnerWidth,
+              availableInnerHeight,
+              true,
+              LayoutPassReason::kStretch,
+              layoutMarkerData,
+              depth,
+              generationCount);
+        };
+
+        if (shouldStretch) {
+          // Existing stretch behavior: if auto margins are present, Yoga leaves
+          // sizing alone so those margins can absorb cross-axis free space.
           // If the child defines a definite size for its cross axis, there's
           // no need to stretch.
           if (!child->hasDefiniteLength(
@@ -1659,71 +1726,53 @@ static void calculateLayoutImpl(
             float childMainSize =
                 child->getLayout().measuredDimension(dimension(mainAxis));
             const auto& childStyle = child->style();
-            float childCrossSize = childStyle.aspectRatio().isDefined()
+            const float childCrossSize = childStyle.aspectRatio().isDefined()
                 ? child->style().computeMarginForAxis(
                       crossAxis, availableInnerWidth) +
                     (isMainAxisRow
                          ? childMainSize / childStyle.aspectRatio().unwrap()
                          : childMainSize * childStyle.aspectRatio().unwrap())
                 : flexLine.layout.crossDim;
-
-            childMainSize += child->style().computeMarginForAxis(
-                mainAxis, availableInnerWidth);
-
-            SizingMode childMainSizingMode = SizingMode::StretchFit;
-            SizingMode childCrossSizingMode = SizingMode::StretchFit;
-            constrainMaxSizeForMode(
-                child,
-                direction,
-                mainAxis,
-                availableInnerMainDim,
-                availableInnerWidth,
-                &childMainSizingMode,
-                &childMainSize);
-            constrainMaxSizeForMode(
-                child,
-                direction,
-                crossAxis,
-                availableInnerCrossDim,
-                availableInnerWidth,
-                &childCrossSizingMode,
-                &childCrossSize);
-
-            const float childWidth =
-                isMainAxisRow ? childMainSize : childCrossSize;
-            const float childHeight =
-                !isMainAxisRow ? childMainSize : childCrossSize;
-
-            auto alignContent = node->style().alignContent();
-            auto crossAxisDoesNotGrow =
-                alignContent != Align::Stretch && isNodeFlexWrap;
-            const SizingMode childWidthSizingMode =
-                yoga::isUndefined(childWidth) ||
-                    (!isMainAxisRow && crossAxisDoesNotGrow)
-                ? SizingMode::MaxContent
-                : SizingMode::StretchFit;
-            const SizingMode childHeightSizingMode =
-                yoga::isUndefined(childHeight) ||
-                    (isMainAxisRow && crossAxisDoesNotGrow)
-                ? SizingMode::MaxContent
-                : SizingMode::StretchFit;
-
-            calculateLayoutInternal(
-                child,
-                childWidth,
-                childHeight,
-                direction,
-                childWidthSizingMode,
-                childHeightSizingMode,
-                availableInnerWidth,
-                availableInnerHeight,
-                true,
-                LayoutPassReason::kStretch,
-                layoutMarkerData,
-                depth,
-                generationCount);
+            relayoutChildWithCrossSize(childCrossSize, availableInnerCrossDim);
           }
         } else {
+          const bool hasPercentCrossLength =
+              child->getProcessedDimension(dimension(crossAxis)).unit() ==
+              Unit::Percent;
+          // An auto cross-size parent only knows its own content-derived cross
+          // size after Step 6. Resolve percent cross sizes against that line
+          // size here; earlier measurement may have seen an indefinite owner
+          // and collapsed the child to padding/border.
+          const FloatOptional resolvedPercentCrossLength =
+              hasPercentCrossLength &&
+                  (sizingModeCrossDim == SizingMode::MaxContent ||
+                   sizingModeCrossDim == SizingMode::FitContent) &&
+                  yoga::isDefined(flexLine.layout.crossDim)
+              ? child->getResolvedDimension(
+                    direction,
+                    dimension(crossAxis),
+                    flexLine.layout.crossDim,
+                    isRow(crossAxis) ? flexLine.layout.crossDim
+                                     : availableInnerWidth)
+              : FloatOptional{};
+
+          if (resolvedPercentCrossLength.isDefined()) {
+            const float resolvedPercentCrossSizeWithMargin =
+                resolvedPercentCrossLength.unwrap() +
+                child->style().computeMarginForAxis(
+                    crossAxis, availableInnerWidth);
+            // Relayout only if the late percent resolution would change the
+            // measured size. This keeps already-correct percentage children on
+            // the normal positioning-only path.
+            if (!yoga::inexactEquals(
+                    resolvedPercentCrossSizeWithMargin,
+                    child->dimensionWithMargin(
+                        crossAxis, availableInnerWidth))) {
+              relayoutChildWithCrossSize(
+                  resolvedPercentCrossSizeWithMargin, flexLine.layout.crossDim);
+            }
+          }
+
           const float remainingCrossDim = containerCrossAxis -
               child->dimensionWithMargin(crossAxis, availableInnerWidth);
 
@@ -1732,8 +1781,8 @@ static void calculateLayoutImpl(
             leadingCrossDim += yoga::maxOrDefined(0.0f, remainingCrossDim / 2);
           } else if (child->style().flexEndMarginIsAuto(crossAxis, direction)) {
             // No-Op
-          } else if (child->style().flexStartMarginIsAuto(
-                         crossAxis, direction)) {
+          } else if (
+              child->style().flexStartMarginIsAuto(crossAxis, direction)) {
             leadingCrossDim += yoga::maxOrDefined(0.0f, remainingCrossDim);
           } else if (alignItem == Align::FlexStart) {
             // No-Op
