@@ -26,11 +26,24 @@ TEST(Style, computed_border_is_floored) {
   ASSERT_EQ(borderStart, 0.0f);
 }
 
-TEST(Style, computed_gap_is_floored) {
+TEST(Style, computed_gap_is_not_floored) {
   yoga::Style style;
   style.setGap(Gutter::Column, StyleLength::points(-1.0f));
   auto gapBetweenColumns = style.computeGapForAxis(FlexDirection::Row, 0.0);
-  ASSERT_EQ(gapBetweenColumns, 0.0f);
+  ASSERT_EQ(gapBetweenColumns, -1.0f);
+}
+
+TEST(Style, undefined_gap_resolves_to_zero) {
+  yoga::Style style;
+  ASSERT_EQ(style.computeGapForAxis(FlexDirection::Row, YGUndefined), 0.0f);
+  ASSERT_EQ(style.computeGapForAxis(FlexDirection::Column, YGUndefined), 0.0f);
+}
+
+TEST(Style, negative_percentage_gap) {
+  yoga::Style style;
+  style.setGap(Gutter::Row, StyleLength::percent(-10.0f));
+  ASSERT_EQ(style.computeGapForAxis(FlexDirection::Column, 200.0f), -20.0f);
+  ASSERT_EQ(style.computeGapForAxis(FlexDirection::Column, YGUndefined), 0.0f);
 }
 
 TEST(Style, computed_margin_is_not_floored) {
